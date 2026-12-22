@@ -1,192 +1,466 @@
 # MissionViz User Guide
 
-Welcome to the **MissionViz** User Guide. MissionViz is an open-source post-processing and analysis workbench for Earth-vehicle recordings (launch vehicles, spacecraft, drones, and rovers). It bridges raw telemetry data files with an interactive web-based visualization console featuring a 3D Cesium globe, linked 2D/3D multi-curve plots, a part/topic hierarchical timeline, and comprehensive event telemetry.
+MissionViz is an open-source **post-processing workbench for Earth-vehicle recordings**. It turns one recording file into an interactive flight-console webapp: a CesiumJS Earth view, linked 2D and 3D plots, a parts/topics timeline, events, and a synchronized playback clock.
 
----
+This guide describes the current MissionViz webapp and the ROS1 `.bag` recording format. For implementation details, see the [Developer Guide](developer-guide.md) and the [recording schema](../schema-v1-bag.md).
 
-## 1. Introduction to MissionViz
+> **Scope:** MissionViz is for reviewing recordings after they have been produced. It does not run simulations, accept live telemetry streams, or send commands to vehicles.
 
-MissionViz is designed strictly for **post-processing analysis** — it does not perform simulations, live streaming, or spacecraft control. Instead, it follows a clean architecture:
-$$\text{One Data File (.bag)} \longrightarrow \text{FastAPI Server} \longrightarrow \text{Webapp Console}$$
+## Contents
 
-Key design highlights:
-- **Zero Configuration & Self-Contained**: The Docker image vendors CesiumJS and Chart.js, enabling fully offline-capable operation without external CDN calls or Cesium Ion tokens.
-- **Synchronized Master Clock**: Scrubbing, playing, or selecting a time window instantly synchronizes the 3D globe, plots, timeline cursor, and active vehicle orientations.
-- **Professional Engineering UI**: Light theme by default (with a persistent dark mode toggle), clean flat panels, 1 px borders, blue primary action accents, a slim topbar, and a minimizable sidebar.
+1. [Introduction](#1-introduction)
+2. [Getting started](#2-getting-started)
+3. [Earth and 3D globe view](#3-earth-and-3d-globe-view)
+4. [2D multi-curve plots](#4-2d-multi-curve-plots)
+5. [3D plots](#5-3d-plots)
+6. [Timeline and timebar](#6-timeline-and-timebar)
+7. [Inspector and side panel](#7-inspector-and-side-panel)
+8. [Export, view configs, and watch mode](#8-export-view-configs-and-watch-mode)
+9. [System images and UI screenshots](#9-system-images-and-ui-screenshots)
+10. [Troubleshooting and preferences](#10-troubleshooting-and-preferences)
 
----
+## 1. Introduction
 
-## 2. Getting Started & Running MissionViz
+The basic data flow is:
 
-### Running via Container (Docker / Podman)
-The easiest way to run MissionViz is via container. It is self-contained and requires no API tokens or external internet access at runtime.
+```text
+one ROS1 .bag recording → FastAPI server → browser ES modules → linked views
+```
+
+A recording contains:
+
+- **Parts** — vehicles, stages, payloads, ground objects, or other objects. Parts can form a parent/child tree and have birth/death times.
+- **Topics** — typed time series belonging to parts, such as position, attitude (TF), scalar telemetry, text, and constants.
+- **Segments** — named mission phases, which may overlap.
+- **Events** — discrete markers with a time, name, kind, and optional JSON payload.
+
+The browser fetches the catalog first and then fetches each topic's series. All views share one master clock: seeking or playing updates the globe, plots, timeline playhead, pinned values, HUD, and camera followers together.
+
+The included demo is an invented multipart ascent followed by orbital coast. It is useful for learning the interface before opening your own recording. The current demo catalog has 10 parts, 48 topics, and a 6,000-second duration; use **File → Download recording (.bag)** or the API catalog to inspect the exact contents of your recording.
+
+### Main window regions
+
+| Region | Purpose |
+|---|---|
+| Top menu bar | File, Edit, View, Settings, and Help actions |
+| View tab bar | Switch between independent pane layouts; add a new empty tab with `+` |
+| Center viewports | Globe, 2D plot, and 3D plot panes; panes can be split, floated, or closed |
+| Right settings panel | General display controls, recording information, pinned values, HUD picks, and the context-sensitive inspector |
+| Bottom timeline | Time axis, segments, events, parts, topics, selection, and time-window controls |
+| Transport bar | Play/pause, previous/next marker, reset, rate, loop mode, theme, bag reload, and auto-refresh |
+
+Times in the UI are seconds relative to the recording epoch and are shown as `T+…s`.
+
+## 2. Getting started
+
+### 2.1 Run with Docker or Podman
+
+From the repository root:
 
 ```bash
-# Using Docker Compose
+# Docker Compose (builds the image and mounts ./data/recordings)
 docker compose up --build
 
-# Or using plain Docker / rootless Podman
+# Plain Docker
+docker build -t missionviz-mvp .
+docker run --rm -p 8000:8000 missionviz-mvp
+
+# Rootless Podman
 podman build -t missionviz-mvp .
 podman run -d --name missionviz -p 8000:8000 localhost/missionviz-mvp
 ```
-Once running, open your browser at `http://127.0.0.1:8000`.
 
-### Running Locally (Python Development)
-If you prefer running the development server locally:
+Open **http://127.0.0.1:8000**. Using `127.0.0.1` rather than `localhost` avoids IPv6/port-forwarding problems on some Linux container setups.
+
+The image builds with Python 3.14 and vendors CesiumJS 1.148.1, Chart.js 4.6.3, and Leaflet 1.9.4. No Cesium ion token is required. The container itself can serve the application without internet access, but online imagery, terrain, and Overpass buildings still require network access; see [Base maps and layers](#31-base-maps-and-layers).
+
+To use a different recording with Compose, set `MVIZ_BAG` or place the file in `./data/recordings`. The Compose file mounts that directory at `/app/data/recordings` so a notebook on the host can replace the bag while the server is running.
+
+### 2.2 Run a development server
 
 ```bash
-# 1. Create and activate virtual environment
 python3 -m venv .venv
-source .venv/bin/activate
-
-# 2. Install dependencies
-pip install -r requirements.txt
-
-# 3. Regenerate demo recording bag data
-python scripts/make_bag.py
-
-# 4. Start the FastAPI development server
-uvicorn app.main:app --port 8000 --reload
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python scripts/make_bag.py       # regenerate the demo .bag
+.venv/bin/uvicorn app.main:app --port 8000
 ```
-Open `http://127.0.0.1:8000` in your browser. *(Note: Without vendored assets, `index.html` falls back to CDN CDNs on first load).*
 
----
+Then open `http://127.0.0.1:8000`.
 
-## 3. The Earth / 3D Globe View (`MapViewTool`)
+The bag is opened at server startup. After regenerating or replacing the default bag, **restart the server**. To select another file without changing the default:
 
-The 3D globe pane renders the planet and vehicle missions using **CesiumJS** (backed by an offline-capable ellipsoid and open imagery providers).
+```bash
+MVIZ_BAG=/absolute/path/to/recording.bag .venv/bin/uvicorn app.main:app --port 8000
+```
 
-### Base Maps & Imagery
-- **OpenStreetMap (OSM)**: Token-free default tile provider (`OpenStreetMapImageryProvider`) when online.
-- **Satellite Imagery**: Esri World Imagery tiles (`UrlTemplateImageryProvider`) for high-resolution aerial context.
-- **Bare Ellipsoid**: Clean plain globe fallback for offline or stripped operational environments.
-- **Toggles**: Easily switch between base styles using segmented pills in the right-side Display settings or View menu.
-- **Terrain Elevation**: Optional ArcGIS World Elevation terrain layer with depth testing and water mask.
-- **Graticule**: Toggle latitude/longitude grid lines over the globe.
+For local development without the vendored web libraries, `index.html` can fall back to pinned CDN copies of Cesium, Chart.js, and Leaflet. That fallback needs internet access. The container image is the reproducible, self-contained option.
 
-### KSP-Style Camera Modes (`applyCamera`)
-MissionViz provides advanced camera tracking modes inspired by aerospace flight simulators:
-1. **Follow (`follow`)**: Orbit tracking (`viewer.trackedEntity = followEnt`). Camera follows the selected part's position while allowing orbital rotation.
-2. **Frame (`frame` / `FRM`)**: Rigidly locked to the target part's local ENU (East-North-Up) reference frame.
-3. **Attach (`attach` / `ATC`)**: Rigidly locked to the target part's **body frame** (`ENU ∘ TF quaternion`), meaning the camera rotates dynamically with the vehicle's attitude (pitch-over, roll, tumble).
-4. **Frozen (`frozen` / `FRZ`)**: Freezes camera motion relative to the world or reference frame.
-5. **Look-At & Rotation Helpers**: Independent `camLookAt` (position stays on anchor, orientation points at a second object) and `camRot` (fixed heading/pitch/roll relative to view direction).
-6. **Lifetime Clamping**: Camera tracking automatically clamps time values to the topic's active `[t_start, t_end]`, allowing you to follow a spent booster or separated stage even after it has stopped emitting telemetry.
+### 2.3 Open, download, and regenerate recordings
 
-### Visual Elements on Globe
-- **Models**: Cylinder-and-cone parameterized 3D vehicle models (scaled $\times 100$, oriented precisely via TF quaternions). Supports specialized geometries: rocket booster stages, fairings, kick stages, satellites with solar panels, and control center buildings.
-- **Trajectories & Traces**: Color-coded polyline tracks with data point markers. Selecting a time period on the timeline filters globe track positions to exact time bounds (`[t0, t1]`).
-- **Orientation TF Axes**: Red ($X$), Green ($Y$), and Blue ($Z$) vector arrows illustrating body axes derived from ROS QuaternionStamped orientation topics.
-- **NED Widget**: A bottom-left widget displaying North-East-Down orientation relative to the camera view matrix. Clicking the widget cycles coordinate frames (`NED`, `ENU`, `ECEF`).
-- **Info Layers**: Optional tinted atmospheric shell overlays driven by global meteorological/environmental topics (sun terminator, humidity, wind, pressure, temperature).
+- **File → Open recording…** uploads a raw ROS1 `.bag` through `POST /api/recording`. The filename must end in `.bag`, and the body must be a valid MissionViz bag. A successful upload replaces the active in-memory recording and reloads the page.
+- **File → Download recording (.bag)** downloads the active file through `GET /api/recording/bag`.
+- **`python scripts/make_bag.py`** regenerates `data/recordings/invented-ascent-multipart.bag` from `missionviz_msgs/examples/write_demo_bag.py`.
+- **File → Reload** reloads the browser page. This is different from the transport-bar **⟳** button, which re-reads data from disk without a full page reload; see [Watch mode](#82-automated-disk-reloading-watch-mode).
 
----
+### 2.4 A first five-minute tour
 
-## 4. 2D Multi-Curve Plots (`Plot2DTool`)
+1. Press **Play** in the transport bar. Watch the playhead, pinned values, plots, and part markers move together.
+2. Click a part name in the timeline to select/follow it. Shift-click additional parts to follow their average position.
+3. Drag one numeric topic onto a pane for a time plot. Drag a second topic onto the same plot for another curve.
+4. Select two topics with the circle indicators and drag the selection onto a pane for an X-vs-Y plot. Select three numeric topics for a 3D plot.
+5. Drag across the timeline to select a period. The selected period filters or highlights linked data and becomes the playback loop bounds.
+6. Click a pane header to open its own export, axis, event, and selection settings in the inspector.
 
-Plot 2D panes powered by **Chart.js** allow deep inspection of scalar telemetry over time.
+## 3. Earth and 3D globe view
 
-- **Multi-Curve Support**: Drop multiple numeric topics onto the same plot pane to overlay curves on a shared time axis.
-- **Dual Y-Axis (`y1`)**: When curves have conflicting units (e.g., Altitude in meters vs. Velocity in m/s), automatic scaling places the second unit on a dedicated right-hand $Y$-axis (`y1`). Right-clicking a curve lets you remove it or move it between axes.
-- **Rubber-Band Time Selection & Cursor**: Dragging across the plot or timeline selects a precise time window (`state.timeSel`). A red vertical cursor line and data-point rings (`pointRadius: 2.5`) highlight the exact value at the current playhead time. Clicking anywhere on the plot seeks the master clock.
-- **ParaView-Style Colormaps**: Color data points and curves using scientific lookup tables (Rainbow, Grayscale, Heat, Coolwarm, Viridis, Magma) with auto or fixed data ranges.
-- **Events & Segment Overlays**: Toggle vertical event marker lines and segmented background shading directly inside the plot area.
+The normal globe pane is implemented by **`MapViewTool`** in `app/static/js/plotting_tools/mapview/view3d.js`, using CesiumJS. A working WebGL/WebGL2 context is required for the Cesium renderer.
 
----
+If Cesium cannot start, MissionViz keeps the rest of the application usable. It tries a **Leaflet tiled map** first, then an interactive **2D canvas globe**, and finally displays an explanatory unavailable message. The fallback map still shows recorded tracks and current part positions; it is not a Cesium 3D scene. If a pane says **Map (fallback)** or **2D globe (fallback)**, check the browser's WebGL/graphics-acceleration settings.
 
-## 5. 3D Plots (`Plot3DTool`)
+### 3.1 Base maps and layers
 
-MissionViz features a custom canvas-rendered 3D scatter and line plotting tool (`Plot3DTool`) modeled after matplotlib.
+The general settings panel (select the MissionViz brand icon) and the View menu expose the following controls.
 
-- **Drop-Order Axes**: Dropping **3 numeric topics** onto a pane in specific order automatically converts it into a 3D plot where:
-  - Axis 1 (X/Green) = First dropped topic
-  - Axis 2 (Y/Blue) = Second dropped topic
-  - Axis 3 (Z/Red) = Third dropped topic
-- **Controls & Interaction**: Drag to rotate the 3D perspective, scroll to zoom in/out, and right-click to remove an axis.
-- **Validation**: Non-numeric topics (text, binary $0/1$ flags) are automatically rejected with a helpful toast hint.
-- **Current-Time Marker & Event Labels**: A glowing red ring highlights the vehicle's 3D coordinate at the current master clock time, accompanied by colored event name labels.
+| Control | Behavior |
+|---|---|
+| **OSM map** | Uses the token-free OpenStreetMap imagery provider. Requires internet access for tiles. |
+| **Satellite** | Uses Esri World Imagery through a URL-template provider. Requires internet access; no ion token is used. |
+| **Bare** | Removes the imagery layer and shows the plain ellipsoid. This is the useful offline/stripped-down mode. |
+| **Terrain (depth)** | Attempts to use ArcGIS World Elevation 3D terrain. If unavailable, MissionViz falls back to the ellipsoid terrain provider. |
+| **Graticule** | Draws latitude/longitude grid lines. |
+| **3D buildings (OSM)** | Queries OpenStreetMap building ways through Overpass and extrudes their polygons by height. This is token-free and distinct from Cesium's ion-based OSM buildings tileset. |
+| **Info layers** | Optional translucent Earth shells driven by topics such as sun illumination/elevation, humidity, wind speed, pressure, and temperature. |
 
----
+Online tile or terrain failure is not a data-loss error. MissionViz can switch to the bare ellipsoid and show a hint. Overpass buildings use multiple mirrors, retries, error-page detection, a failure cooldown, and a bounding-box cache only after a successful response. Buildings are loaded for the current camera area and are capped to avoid unbounded entity creation.
 
-## 6. Timeline & Timebar (`timebar.js`)
+### 3.2 Tracks, models, orientation, and selection
 
-The bottom timeline is the central hub for mission time management, parts navigation, and topic selection.
+For each part with a position topic, the globe can show:
 
-- **Sticky Rows & Compact Mode**: Time, segment, and event rows remain sticky at the top while scrolling through the parts/topics tree. Clicking the minimize arrow (`▾/▴` or View menu) collapses the tree into a clean compact mode, freeing vertical space for viewports.
-- **Segments & Event Sublevels**:
-  - **Segments**: Stacked interval lanes representing mission phases (booster burn, MECO, staging, separation, cruise). Clicking a segment selects its time period; double-clicking focuses the view window on it.
-  - **Events**: Organized into sublevels by event `kind`. Features **8 distinct SVG shapes** and customizable color pickers. Collapsed modes show the top 4 sublevels. Overlapping event names automatically fade on collision and expand on hover.
-- **Excel-Style Multi-Topic Selection**:
-  - Each topic row features a circle indicator (`.tsel`) on the far left.
-  - **Circle click**: Toggles topic in/out of selection.
-  - **Row click**: Selects exclusively.
-  - **Ctrl/Cmd + Click**: Adds/removes individual topics.
-  - **Shift + Click**: Selects a range from the anchor topic.
-  - **X/Y Counter**: The TIME row displays an active selection counter (`#tl-selcount`).
-- **Drag-and-Drop Drop Actions**: Dragging a multi-topic selection onto an empty view pane automatically triggers smart layout rules:
-  - 1 topic $\rightarrow$ Plotted against time.
-  - 2 topics $\rightarrow$ X-vs-Y phase plot (`pane.mode = "xy"`).
-  - 3 topics $\rightarrow$ Converted to a 3D plot (`Plot3DTool`).
-- **Topic Filter Search Bar**: The TIME row label acts as a live search filter (`#tl-search`, `mviz-search`) matching part IDs, labels, and topic paths instantly.
-- **Playhead & Skip Controls**:
-  - The red playhead carries a time pill (`#ph-time`, `T+…s`) clamped inside the lane.
-  - **Skip buttons** (`⏮`/`⏭`) in the top bar adjacent to Play jump instantly to the previous/next event or segment boundary.
-  - **Auto-centering**: The time window automatically tracks the playhead during playback.
+- a **trajectory polyline** and sampled track points;
+- a current-position **marker and label**;
+- a primitive **3D model** appropriate to the part's `model.kind` (rocket, fairing, satellite, boat, or building);
+- **TF body axes** — X red, Y green, Z blue — when frames are enabled;
+- hover cross-highlighting between the timeline and globe.
 
----
+Rocket-like models use an exaggerated `MODEL_SCALE` of 100 so they remain visible during close following. Boats and buildings use their recorded real-world dimensions. Orientation is the local ENU frame composed with the part's TF quaternion. Parts with no position topic, or with `model: null` and no other visual representation, remain timeline-only objects.
 
-## 7. Inspector & Side Panel
+Use the part row checkbox to show/hide a part on the globe, and its context menu or inspector to toggle its trace. Selecting a period on the timeline filters globe tracks and track points to that period. Hovering a part row highlights its globe track.
 
-The right-side panel (`#sidebar`) houses metadata, search tools, pinned live variables, and context-sensitive editable properties.
+### 3.3 KSP-style camera modes
 
-- **Pinned Live Values (`mviz-pins`)**: Pin critical telemetry topics to keep them visible at a glance with real-time updating values during scrubbing or playback.
-- **Editable Part & Topic Properties (`mviz-props`)**: Click any part or topic in the timeline to open its editable properties in the inspector (custom display colors, unit strings, visibility flags, trace toggles, and data decimation limits).
-- **View Tab Management (`mviz-tabs`)**:
-  - Create, rename, and color-code multiple independent view tabs in the bottom tab bar.
-  - Switch between layouts instantly.
-  - Export view configurations to YAML format.
+Camera settings are per globe pane. Select the pane header to open them in the inspector, or use the pane's **FIT / FRM / ATC / FRZ** buttons.
 
----
+| Mode | What it does |
+|---|---|
+| **Follow / orbit** | Tracks the selected object, or the explicit **follow** object, while allowing mouse orbiting around it. |
+| **Frame (`FRM`)** | Keeps the camera rigidly attached to the anchor's local **ENU** frame. |
+| **Attach (`ATC`)** | Keeps the camera rigidly attached to the anchor's **body frame** (`ENU ∘ TF`). If the vehicle pitches, rolls, or tumbles, the camera turns with it. |
+| **Frozen (`FRZ`)** | Keeps the current camera pose instead of following the anchor. Press again to release the freeze. |
+| **FIT** | Fits the current selection, or all tracks when there is no useful selection. |
 
-## 8. Export & Watch Mode
+Additional camera controls:
 
-- **Multi-Format Export**:
-  - **View Panes**: Export any 3D globe or plot view to PNG or JPG (with automatic white canvas compositing).
-  - **2D/3D Plots**: Export underlying data series to CSV or vector SVG graphics.
-  - **View Config**: Export full workspace layouts to YAML (`tabs:` schema).
-- **Automated Disk Reloading (`/api/watch` & `POST /api/reload`)**:
-  - MissionViz monitors the active `.bag` file on disk via an asynchronous background watcher (`app/watcher.py`).
-  - When a notebook or simulation script updates the `.bag` file (written atomically via `os.replace`), the server broadcasts an SSE notification (`GET /api/watch`).
-  - With the **Auto** refresh toggle enabled, the webapp updates **in place** instantly (displaying a diff toast showing added/removed topics and time range changes) — preserving your zoom windows, pane layouts, themes, and selections without requiring a manual browser reload.
+- **Follow object** (`camAttach`) chooses a specific anchor instead of using the current selection.
+- **Look at** (`camLookAt`) keeps the camera position on the anchor while aiming its orientation at a second object.
+- **Fixed rotation** (`camRot`) applies heading/pitch/roll offsets relative to the view direction. It can be used independently of follow and look-at.
+- Position and attitude sampling is clamped to a topic's `[t_start, t_end]`. A dead stage therefore remains followable at its last sample instead of disappearing when playback continues.
+- **Home / Top view / Orbit** and the **Labels / Traces / Points / Frames** chips provide quick per-pane view options.
+- **Reset cameras** returns globe cameras to a broad track view.
 
----
+Camera mode, anchor, look-at target, fixed rotation, pane options, and color-by settings are included in saved view-tab configuration and YAML export.
 
-## 9. System Images & UI Screenshots
+### 3.4 NED widget
 
-Below are reference descriptions and markdown placeholders for the primary MissionViz interface views:
+The small circular widget in the globe pane shows the camera's orientation using the camera **view matrix**. Click it to cycle through:
 
-* **Figure 1: Main Application Console Overview**
-  ```markdown
-  ![MissionViz Main Console](images/ui-overview.png)
-  ```
-  *Description*: The main workstation interface showing the slim topbar (File, Edit, View, Settings, Help menus alongside transport controls, rate selector, and time readout), the 3D Cesium globe viewport with OpenStreetMap tiles and vehicle trajectory tracks, the bottom timeline with segments and event sublevels, and the minimizable right-side inspector panel.
+- **NED** — North/East/Down;
+- **ENU** — East/North/Up;
+- **ECEF** — Earth-centered, Earth-fixed X/Y/Z.
 
-* **Figure 2: Multi-Curve 2D Plot & Dual Axis**
-  ```markdown
-  ![2D Plot Pane](images/ui-plot2d.png)
-  ```
-  *Description*: A Chart.js 2D plot pane displaying multiple vehicle telemetry curves with dual $Y$-axes (`y1` right axis for distinct units), current-time point markers, and rubber-band time selection shading.
+The selected convention is persisted as `mviz-ned`.
 
-* **Figure 3: Timeline & Event Sublevels**
-  ```markdown
-  ![Timeline and Events](images/ui-timeline.png)
-  ```
-  *Description*: The bottom timeline showing sticky time rows, segment lanes, event markers rendered with custom SVG shapes and color pickers, and part/topic trees with data-point dot density indicators.
+## 4. 2D multi-curve plots
 
-* **Figure 4: 3D Plot & Globe Follow Mode**
-  ```markdown
-  ![3D Plot and Globe View](images/ui-plot3d-globe.png)
-  ```
-  *Description*: A custom canvas 3D scatter plot alongside a 3D globe view in body-frame attach mode (`ATC`), demonstrating vehicle orientation TF axes and NED navigation widgets.
+**`Plot2DTool`** uses Chart.js line charts. It supports ordinary time plots and two-topic X-vs-Y plots.
 
----
+### 4.1 Creating and editing curves
+
+- Drag a plottable topic onto a pane to create a time plot.
+- Drop additional topics onto the same pane to add curves.
+- A position topic contributes altitude, latitude, and longitude components; latitude/longitude are initially hidden so the usual first view is altitude.
+- Text and quaternion topics are not plottable as ordinary scalar curves.
+- Click a pane header to edit curve colors, left/right axis assignment, point visibility, and removal in the inspector.
+- Right-click near a curve to remove it or move it to the other Y axis.
+
+When a newly added curve has a different type or units from the first curve, it is assigned to the **right-hand axis** (`y1`, displayed as `y2`). Curves with the same type and compatible units stay on the left `y` axis. You can override the assignment manually.
+
+### 4.2 X-vs-Y plots
+
+Select exactly two plottable topics and drag the selection onto a pane. The first topic supplies X values and its time grid; the second supplies Y values sampled at those times. Each point retains its original time, so clicking near a point seeks the master clock to that time. This is useful for phase plots, thrust-versus-speed, or altitude-versus-range inspections.
+
+### 4.3 Cursor, current-time markers, and selection
+
+- A red vertical cursor marks the current master-clock time on time plots.
+- Every visible curve gets a current-data marker at the nearest sample. The marker is drawn as a filled point with a contrasting ring.
+- In X-vs-Y mode, the current-time marker is placed on the nearest point instead of drawing a time axis.
+- Clicking a time plot seeks to the clicked time. Clicking an X-vs-Y plot seeks to the nearest point's recorded time.
+- **Rubber-band period selection is performed on the timeline**. The linked 2D plot responds to that selection; the plot canvas itself is primarily click-to-seek and right-click-to-edit.
+
+The pane inspector provides two selection modes:
+
+| Mode | Result |
+|---|---|
+| **Filter to selection** | Only data inside `state.timeSel` is drawn; the X axis can be restricted to the selected bounds. |
+| **Show all + highlight** | All data remains visible, the selected period is shaded, and a segment name is shown when the selection came from a segment. |
+
+Other plot options include automatic or fixed X/Y/Y1 limits, event overlays, data-point visibility, and step rendering for sparse/`interp: "step"` or constant topics.
+
+### 4.4 Value-based colors
+
+The shared **Color points by value** controls let you choose a numeric driver topic and a ParaView-style lookup table: `rainbow`, `grayscale`, `heat`, `coolwarm`, `viridis`, or `magma`. The range can follow the driver data automatically or use fixed minimum/maximum values. This coloring is available on 2D plots, 3D plots, and globe track points, and is saved in the pane configuration.
+
+## 5. 3D plots
+
+**`Plot3DTool`** is a custom **2D-canvas renderer with a 3D projection**. It does not require WebGL and does not depend on Matplotlib. Its axis arrows, labels, tick markers, and value labels are Matplotlib-style, while rotation and zoom are implemented directly in `plot3d.js`.
+
+### 5.1 Building a 3D plot
+
+There are three ways to create one:
+
+1. Select and drag **three numeric scalar topics** onto a pane. The default drop behavior converts the pane to a 3D plot.
+2. **Shift-drop** numeric topics to start or extend a 3D plot.
+3. Choose **View → New 3D plot pane**, then drop topics onto the empty 3D pane.
+
+Drop order determines the axes:
+
+| Order | Color | Meaning |
+|---|---|---|
+| First topic | Green | Axis 1 / X |
+| Second topic | Blue | Axis 2 / Y |
+| Third topic | Red | Axis 3 / Z |
+
+A 3D axis must be a scalar topic with finite numeric samples and must not be binary/bool-like (values contained in `{0, 1}`). Text, quaternion, unknown, and binary topics are rejected with a hint. A step signal such as thrust is allowed when its values are numeric and not merely 0/1. A pane holds at most three axes; the workspace holds at most four panes.
+
+### 5.2 Reading and interacting with the plot
+
+- Points are sampled on the first axis topic's time grid; the other axes are sampled at those times.
+- A line connects points in time order, and scatter points are drawn with depth ordering.
+- The renderer draws a unit-cube framework, colored axis arrows, axis labels, and **minimum/middle/maximum tick markers with numeric labels**.
+- **Drag** to rotate; use the **mouse wheel** to zoom.
+- **Right-click** to remove one axis or clear all axes.
+- A red ring marks the point nearest the current master-clock time.
+- When events are enabled, the point nearest each event receives a colored ring and the **event name** is drawn beside it.
+- Selection **filter** mode removes out-of-period points. **Highlight** mode keeps all points and dims those outside the selected period; a segment name can be shown.
+- The inspector provides automatic/fixed limits for each of the three axes, axis removal, event and selection options, value-based coloring, and export buttons.
+
+## 6. Timeline and timebar
+
+The timeline is implemented in `app/static/js/timebar.js`. It is both a time controller and the parts/topics browser.
+
+### 6.1 Sticky rows, segments, and events
+
+The **time**, **segments**, and **events** rows remain sticky while the parts/topics list scrolls. The time axis uses a pixel-aware label step so labels do not overlap on narrow windows.
+
+- **Segments** are named intervals. Overlapping segments are packed into stacked lanes. Click a segment to select its period; double-click to zoom the time window to it.
+- **Events** are grouped into one sublevel per event `kind`. Each sublevel has a shape and color. Click an event marker or name to seek to it.
+- Event names that collide fade; hovering reveals the full name.
+- Collapsed event display, including compact timeline mode, shows only the top four sublevels when more than four exist.
+
+The eight available event shapes are:
+
+```text
+circle · square · triangle · diamond · star · cross · pentagon · hexagon
+```
+
+Right-click an event marker or its legend/sublevel chip to choose a shape and color. Drag the legend chips to reorder sublevels. Event order and styles are persisted.
+
+### 6.2 Parts and topics
+
+**Part rows** provide:
+
+- a contract/expand chevron;
+- a show-on-globe checkbox;
+- a color swatch and part name;
+- click to select/follow, Shift-click for multi-part selection and average-position following;
+- right-click actions for information, selection, zoom, visibility, and trace toggling;
+- a contracted density summary of active topics over time.
+
+**Topic rows** provide:
+
+- a selection circle, type icon, topic name, and right-aligned italic units;
+- a lifetime line and data-point dots (hover a dot for its time and value);
+- a gray zebra treatment and `const` tag for constant topics;
+- drag-and-drop plotting and a right-click menu with details, pin/unpin, plot in a new pane, and copy path.
+
+The **Traffic density** pills (Normal/Busy/Very busy) control the timeline dot stride. They do not change the underlying recording.
+
+### 6.3 Excel-style topic multi-selection
+
+| Action | Selection behavior |
+|---|---|
+| Click the circle at the left of a topic row | Toggle that topic in/out of the multi-selection |
+| Click the topic row | Select only that topic and make it the anchor |
+| Ctrl/Cmd + click | Toggle the topic while preserving the rest of the selection |
+| Shift + click | Select the range from the anchor to the clicked topic |
+
+The TIME row shows **`X/Y selected`**, where `Y` is the total number of topics in the recording. Dragging one of several selected topics carries the whole selection using the `application/x-mviz-topics` drag payload.
+
+Drop behavior for a multi-selection is:
+
+| Usable selected topics | Result |
+|---|---|
+| 1 | Ordinary topic-versus-time plot |
+| 2 | X-vs-Y plot (`pane.mode = "xy"`) |
+| 3 numeric scalar topics | 3D plot, in selection/drop order |
+| More than 3 | A hint explains that automatic plotting supports one to three topics |
+
+Non-plottable selected topics are skipped with an explanatory hint.
+
+### 6.4 Search filter
+
+The left side of the TIME row contains the **filter topics…** search box and the selection counter. The filter matches part ID, part label, topic name, and full topic path. Multiple whitespace-separated words must all match. The query is persisted as `mviz-search`.
+
+### 6.5 Time-window and playback controls
+
+| Gesture or control | Action |
+|---|---|
+| Wheel/trackpad over a timeline lane | Scrub the current time |
+| Wheel over the left label column | Scroll the parts/topics list natively |
+| Ctrl/Cmd + wheel | Zoom the visible time window around the cursor |
+| Ctrl/Cmd + drag | Zoom into the dragged time region |
+| Plain drag across a lane | Rubber-band select a period (`state.timeSel`) |
+| Plain click | Seek to that time and clear the period selection |
+| Double-click inside a selection | Focus/zoom to the selected period |
+| Double-click elsewhere | Reset to the full recording window |
+| **⏮ / ⏭** beside Play | Jump to the previous/next event time or segment boundary |
+| Playhead `T+…s` pill | Shows the exact current time and stays clamped inside the lane |
+| Rate and mode selectors | Choose playback multiplier and Loop/Once/Backwards behavior |
+
+While playing or seeking, the visible time window auto-centers on the playhead, clamped at the recording boundaries. If a period is selected, playback is clamped/looped inside that period. Selection also updates linked globe tracks, 2D/3D plots, event markers, topic dots, and lifetime-line highlighting.
+
+### 6.6 Compact mode
+
+Use the **▾/▸** chip in the TIME row, the Time bar inspector, or **View → Compact timeline**. Compact mode hides part/topic rows, keeps time/segments/events visible, collapses event sublevels to the top four when necessary, and frees the timeline grid row so the viewports can grow.
+
+## 7. Inspector and side panel
+
+The right panel is a **single-target inspector**. `settings.js` dispatches the current target to the module that owns its UI; it does not duplicate all feature UI itself.
+
+| Inspector target | How to select it | What you can edit |
+|---|---|---|
+| **General** | Click the MissionViz brand icon | Theme, base map, terrain, graticule, buildings, density, HUD topic picker, recording summary, pinned topics |
+| **View tab** | Click a view tab | Tab name and color; tab layout is persisted |
+| **Time** | Click the TIME row | Compact mode, visible time window, density |
+| **Part** | Click a part name | Color, globe visibility, trace, metadata |
+| **Topic** | Click a topic row | Color, units, pin state, type/lifetime/value information |
+| **Pane** | Click a pane header | The selected tool's own props: curves/axes, limits, events, selection mode, color-by, camera, and export |
+
+### 7.1 Pinned live values
+
+Pin a topic from its row context menu or topic inspector. Pinned topics appear in the side panel and update at the master-clock time. Complex values such as position and quaternion have component-aware formatting. Unpin with the row's `✕`, the context menu, or the inspector checkbox. Pins are stored in `mviz-pins`.
+
+### 7.2 Overrides and HUD
+
+Part/topic color and unit overrides are stored in `mviz-props`; visibility, trace, collapsed parts, layers, and other preferences have their own keys. Overrides affect timeline rows, plots, and globe entities without changing the `.bag` file.
+
+The **HUD overlay** starts empty. Pick topics in the General settings or click the HUD frame to reach the picker. The HUD is draggable, minimizable to a pill, and expandable per row to show all components of position/quaternion values. Its position and minimized state are persisted.
+
+### 7.3 View tabs
+
+The `+` button creates a new **empty** tab; it does not silently add a globe. Use View → Split or drag topics onto the empty area to populate it. Tabs have independent pane arrays, names, and colors. `state.panes` always refers to the active tab's array, and layouts are saved in `mviz-tabs`.
+
+Use **File → Save view config — this tab (.yaml)** or **all tabs (.yaml)** to export the layout. The YAML document includes `app: missionviz`, `config_version: 1`, a save timestamp, and a `tabs:` list containing pane types, series/axes, camera settings, selection options, limits, and color-by configuration.
+
+## 8. Export, view configs, and watch mode
+
+### 8.1 Exporting
+
+Select a pane header and use the **Export** buttons in its inspector.
+
+| Format | Available for | Notes |
+|---|---|---|
+| **PNG** | Globe, 2D plot, 3D plot | Captures the current canvas/frame |
+| **JPG** | Globe, 2D plot, 3D plot | JPEG has no alpha, so the image is composited onto white |
+| **CSV** | 2D and 3D plots | Exports plotted rows; multi-curve time plots sample other curves on the first curve's time grid |
+| **SVG** | 2D and 3D plots | Produces a lightweight vector line/scatter rendering; for 3D it is a simplified projection, not an interactive 3D scene |
+| **YAML** | View tabs | Exports this tab or all tabs through the File menu |
+| **`.bag`** | Recording | File → Download recording (.bag) |
+
+Cesium globe rendering uses `preserveDrawingBuffer: true` so image export can read the current frame. Export buttons are also wired through the shared `PlottingTool` options.
+
+### 8.2 Automated disk reloading (watch mode)
+
+MissionViz supports a notebook/recompute workflow:
+
+1. A producer writes a new ROS1 `.bag` atomically (temporary file plus `os.replace`).
+2. `app/watcher.py` polls the active file's MD5, size, and mtime every two seconds.
+3. On a change, the server re-opens the bag, computes a diff, and broadcasts an SSE **`event: bag`** on `GET /api/watch`.
+4. The browser either reloads data automatically or marks the transport-bar **⟳** button as stale.
+
+The diff reports added/removed topics, per-topic old/new time ranges and message counts, duration, event count, and bag identity. With **auto-refresh** enabled (`mviz-autorefresh`), `reloadData()` fetches the new catalog and all series before swapping `state.rec`, then rebuilds the timeline, panels, and viewports **in place**. Pane layout, plots, selections, pins, theme, and HUD picks are preserved where their topics still exist; references to vanished topics are dropped. A toast summarizes the diff. With auto-refresh off, the ⟳ button receives a badge and you choose when to reload.
+
+The transport-bar **⟳** calls `POST /api/reload` and then performs the same in-place data refresh. **File → Reload** is a full browser page reload. Uploading a new recording also reloads the page after the upload succeeds.
+
+For reliable watching, producers should never expose a half-written bag. The supplied `Rosbag` builder writes to `<name>.bag.tmp` and atomically renames it only after a successful close.
+
+## 9. System images and UI screenshots
+
+The following images are bundled with this wiki and use the included demo recording. They are real UI captures, not mockups. The overview was captured in a browser where WebGL was unavailable, so it intentionally shows the **Leaflet map fallback**; a WebGL-enabled browser shows the Cesium globe instead. Plot and timeline captures show the same linked console and may differ with viewport size, theme, enabled layers, and playback time.
+
+### Figure 1 — Main console and map fallback
+
+![MissionViz main console with map fallback](images/ui-overview.png)
+
+The capture shows the menu/transport bars, view tab, map pane with recorded tracks, right settings panel, and bottom timeline. In a normal WebGL-enabled browser, the map pane is the Cesium 3D globe with the camera and layer controls described above.
+
+### Figure 2 — 2D multi-curve plot with dual Y axes
+
+![2D multi-curve plot with left and right Y axes](images/ui-plot2d-pane.png)
+
+Altitude and speed are plotted together. The left axis carries altitude in metres and the right `y2` axis carries speed in m/s. The red cursor and ringed current-data markers show the shared playback time.
+
+### Figure 3 — Timeline, segments, events, and topic rows
+
+![MissionViz timeline with segments events and topic rows](images/ui-timeline.png)
+
+The TIME row contains the topic filter and `0/48 selected` counter. Below it are overlapping segment lanes, event sublevels with shapes/colors, the red playhead and `T+…s` pill, and part/topic rows with lifetime lines and data-point dots.
+
+### Figure 4 — 3D plot axes, labels, ticks, and current-time ring
+
+![3D plot with colored axes labels and tick markers](images/ui-plot3d-pane.png)
+
+Three numeric topics form the green/blue/red axes in drop order. The custom canvas renderer draws the trajectory, scatter points, axis framework, labels, minimum/middle/maximum tick labels, and the current-time marker. Drag to rotate and use the wheel to zoom in the live app.
+
+## 10. Troubleshooting and preferences
+
+### Common issues
+
+| Symptom | What to check |
+|---|---|
+| **Map (fallback)** or **2D globe (fallback)** | WebGL/WebGL2 is unavailable or blocked. Enable graphics acceleration/WebGL in the browser, then reload. Timeline and plots remain usable without it. |
+| Globe is bare or tiles/buildings/terrain are missing | Those layers need internet. Select **Bare** for deliberate offline use; check tile/Overpass/ArcGIS connectivity for online layers. |
+| A regenerated bag does not appear | Restart the development server after running `scripts/make_bag.py`, or use the transport-bar ⟳/auto-refresh workflow for an atomically replaced active bag. |
+| A topic cannot be plotted | Text and quaternion topics are not ordinary scalar curves. A 3D axis also rejects binary `{0,1}` and non-finite/non-numeric data. |
+| A drop does not create the expected plot | One topic makes a time plot, two make X-vs-Y, and three numeric topics make 3D. More than three selected topics are not auto-plotted. The workspace supports four panes. |
+| `localhost` does not connect | Try `http://127.0.0.1:8000`, especially with container port forwarding on Linux. |
+| Settings seem to reset | Preferences are browser-local `localStorage`, not server-side recording data. Clearing site data resets them. |
+
+### Useful preference keys
+
+These keys are stored in the browser's local storage for the MissionViz origin:
+
+| Key | Purpose |
+|---|---|
+| `mviz-theme`, `mviz-mode` | Light/night theme and Loop/Once/Backwards playback mode |
+| `mviz-tabs` | View-tab names, colors, panes, camera settings, and plot options |
+| `mviz-pins`, `mviz-props` | Pinned topics and color/unit overrides |
+| `mviz-basemap`, `mviz-buildings`, `mviz-layers` | Base map, OSM buildings, and info-layer choices |
+| `mviz-compact`, `mviz-density`, `mviz-search` | Compact timeline, dot density, and topic filter |
+| `mviz-collapsed`, `mviz-sidebar` | Contracted parts and sidebar visibility |
+| `mviz-evorder`, `mviz-evstyle` | Event sublevel order, shapes, and colors |
+| `mviz-ned` | NED/ENU/ECEF widget convention |
+| `mviz-autorefresh` | Automatic in-place reload on bag-change SSE events |
+| `mviz-hud`, `mviz-hudpos`, `mviz-hudmin` | HUD topic picks, position, and minimized state |
+
+For the wire format, message definitions, module responsibilities, and CI commands, continue with the [Developer Guide](developer-guide.md).
